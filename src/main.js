@@ -33,7 +33,7 @@ async function load() {
 const IC = { library: '<path d="M5 4h5v16H5zM14 4h5v16h-5z"/>', study: '<rect x="3" y="6" width="18" height="12" rx="3"/>', exam: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 12h6M9 16h6"/>', math: '<path d="M4 20l1-4L16 5l3 3L8 19z"/>', heatmap: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>' };
 const TT = { library: 'Decks', study: 'Study', exam: 'Exam', math: 'Math', heatmap: 'Insights' };
 function render() {
-  const due = S.cards.filter(c => new Date(c.due) <= new Date()).length;
+  const due = live().filter(c => new Date(c.due) <= new Date()).length;
   app.innerHTML = `<header><h1>${TT[S.tab]}</h1><span class="mono meta">${due} due</span></header><main id="v"></main><nav>${Object.keys(TT).map(t => `<button class="${S.tab == t ? 'on' : ''}" data-t="${t}"><svg viewBox="0 0 24 24" width="21" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">${IC[t]}</svg>${TT[t]}</button>`).join('')}</nav>`;
   app.querySelectorAll('nav button').forEach(b => b.onclick = () => { S.tab = b.dataset.t; S.deck = null; render() });
   views[S.tab]($('#v'));
@@ -54,19 +54,22 @@ async function pdfPages(f, max = 8) {
   for (let i = 1; i <= Math.min(p.numPages, max); i++) { const pg = await p.getPage(i), vp = pg.getViewport({ scale: 1.5 }), c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height; await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise; out.push({ inline_data: { mime_type: 'image/jpeg', data: c.toDataURL('image/jpeg', .7).split(',')[1] } }) }
   return out;
 }
+const top = id => { let f = S.folders.find(x => x.id == id); while (f?.parent_id) f = S.folders.find(x => x.id == f.parent_id); return f };
+const live = () => S.cards.filter(c => top(c.folder_id)?.active !== false);
 const cardRow = c => S.edit == c.id ? `<div class="card"><input id="ef" value="${e(c.front)}"><input id="eb" value="${e(c.back)}"><input id="es" value="${e(c.source || '')}" placeholder="Source"><div class="row"><button data-sv="${c.id}">Save</button><button class="ghost" data-cx>Cancel</button></div></div>`
   : `<div class="card"><b>${e(c.front)}</b><div>${e(c.back)}</div><small>${e(c.source || '')}</small><div class="row"><button class="ghost" data-s="${c.id}">${c.starred ? '★' : '☆'}</button><button class="ghost" data-e="${c.id}">Edit</button><button class="ghost" data-d="${c.id}">Delete</button></div></div>`;
 views.library = v => S.cur ? deckView(v) : home(v);
 async function home(v) {
   v.textContent = '';
-  const now = new Date(), due = S.cards.filter(c => new Date(c.due) <= now);
+  const now = new Date(), due = live().filter(c => new Date(c.due) <= now);
   const { data: rv } = await sb.from('reviews').select('folder_id,at').order('at', { ascending: false }).limit(1000);
   const last = {}; (rv || []).forEach(r => { if (r.folder_id && !last[r.folder_id]) last[r.folder_id] = r.at });
   const ago = t => { if (!t) return 'never'; const d = Math.floor((now - new Date(t)) / 864e5); return d < 1 ? 'today' : d + 'd ago' };
   const decks = S.folders.filter(f => !f.parent_id).map(f => { const ids = kids(f.id), cs = S.cards.filter(c => ids.includes(c.folder_id)); return { f, n: cs.length, d: cs.filter(c => new Date(c.due) <= now).length, m: cs.length ? Math.round(100 * cs.filter(c => c.reps >= 3).length / cs.length) : 0, l: ids.map(i => last[i]).filter(Boolean).sort().pop() } });
+  const dk = d => `<button class="deck" style="${d.f.active === false ? 'opacity:.55' : ''}" data-d="${d.f.id}"><b>${e(d.f.name)}</b><span class="mono meta">${d.d} due · ${d.n} cards</span><div class="bar"><i style="width:${d.m}%"></i></div><small class="meta">${d.m}% mastered · studied ${ago(d.l)}</small></button>`, paused = decks.filter(d => d.f.active === false);
   if (S.tab != 'library' || S.cur) return;
-  v.innerHTML = `<div class="home"><section class="due">${due.length ? `<small class="meta">Due today</small><div class="count mono">${due.length}</div><p class="meta">cards waiting across ${decks.filter(d => d.d).length} decks</p><button id="sd">Start review</button>` : `<h2>All caught up for today!</h2><p class="meta">Nothing is due. Try cram mode, or add new cards.</p>`}</section>
-  <section><h3>Decks</h3><p class="meta">Tap a deck to add or import cards.</p>${decks.map(d => `<button class="deck" data-d="${d.f.id}"><b>${e(d.f.name)}</b><span class="mono meta">${d.d} due · ${d.n} cards</span><div class="bar"><i style="width:${d.m}%"></i></div><small class="meta">${d.m}% mastered · studied ${ago(d.l)}</small></button>`).join('') || '<p class="meta">No decks yet. Create your first class below.</p>'}
+  v.innerHTML = `<div class="home"><section class="due">${due.length ? `<small class="meta">Due today</small><div class="count mono">${due.length}</div><p class="meta">cards waiting across ${decks.filter(d => d.d && d.f.active !== false).length} decks</p><button id="sd">Start review</button>` : `<h2>All caught up for today!</h2><p class="meta">Nothing is due. Try cram mode, or add new cards.</p>`}</section>
+  <section><h3>Decks</h3><p class="meta">Tap a deck to add or import cards.</p>${decks.filter(d => d.f.active !== false).map(dk).join('') || '<p class="meta">No decks yet. Create your first class below.</p>'}${paused.length ? `<h3>Paused</h3>${paused.map(dk).join('')}` : ''}
   <div class="row"><input id="fn" placeholder="New class name"><button id="fa">Add</button></div></section></div>`;
   v.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { S.cur = b.dataset.d; render() });
   if ($('#sd')) $('#sd').onclick = () => { S.deck = mkDeck(shuf(due.slice()), 'sr', 'flash'); S.tab = 'study'; render() };
@@ -76,7 +79,7 @@ function deckView(v) {
   const f = S.folders.find(x => x.id == S.cur);
   if (!f) { S.cur = ''; return render() }
   const subs = S.folders.filter(x => x.parent_id == S.cur), cs = S.cards.filter(c => c.folder_id == S.cur), msg = t => $('#msg').textContent = t;
-  v.innerHTML = `<button class="ghost" id="bk">← ${f.parent_id ? 'Back' : 'All decks'}</button><h2 style="margin-top:14px">${e(path(f))}</h2>
+  v.innerHTML = `<button class="ghost" id="bk">← ${f.parent_id ? 'Back' : 'All decks'}</button><h2 style="margin-top:14px">${e(path(f))}</h2>${f.parent_id ? '' : `<button class="ghost" id="pz">${f.active === false ? 'Resume studying this deck' : 'Pause deck (hide from due)'}</button>`}
   <h3>Topics</h3>${subs.map(x => `<button class="ghost" data-go="${x.id}">${e(x.name)}</button> `).join('')}
   <div class="row"><input id="fn" placeholder="New topic in this deck"><button id="fa">Add topic</button></div>
   <h3>Add cards</h3>
@@ -84,6 +87,7 @@ function deckView(v) {
   <div class="card"><b>From text, photos or PDFs</b><textarea id="tx" rows="4" placeholder="Paste notes or a term: definition list…"></textarea><input type="file" id="fl" accept="application/pdf,image/*,text/plain" multiple><div class="row"><input id="nc" type="number" placeholder="Count: Auto" min="1" max="100" style="width:140px"><button id="ag">Generate cards</button></div></div>
   <p id="msg" class="meta"></p><h3>${cs.length} cards</h3>${cs.map(cardRow).join('')}`;
   $('#bk').onclick = () => { S.cur = f.parent_id || ''; render() };
+  if ($('#pz')) $('#pz').onclick = async () => { const { error } = await sb.from('folders').update({ active: f.active === false }).eq('id', f.id); if (error) return alert('Could not update: ' + error.message + ' (run the SQL step to add the active column)'); load() };
   v.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { S.cur = b.dataset.go; render() });
   $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; const { error } = await sb.from('folders').insert({ name, parent_id: S.cur }); if (error) return msg(error.message); load() };
   $('#ca').onclick = async () => { if (!$('#cf').value.trim() || !$('#cb').value.trim()) return msg('Fill in both the front and the back.'); const { error } = await sb.from('cards').insert({ folder_id: S.cur, front: $('#cf').value, back: $('#cb').value, source: $('#cs').value }); if (error) return msg(error.message); load() };
@@ -112,13 +116,13 @@ Return ONE JSON array only: [{"front":"","back":""}].`, parts, true);
 
 views.study = v => {
   if (S.deck) return run(v);
-  v.innerHTML = `<select id="sf">${opts(S.cur)}</select>
+  v.innerHTML = `<select id="sf"><option value="">All active decks</option>${opts(S.cur)}</select>
   <select id="sm"><option value="sr">Spaced repetition (due cards)</option><option value="cram">Cram / full deck</option></select>
   <select id="st"><option value="flash">Flashcards</option><option value="learn">Learn (multiple choice)</option><option value="write">Write</option></select>
   <label><input type="checkbox" id="sh"> Shuffle</label> <label><input type="checkbox" id="so"> Starred only</label><br><button id="go">Start</button><p id="msg"></p>`;
   $('#go').onclick = () => {
-    const ids = kids($('#sf').value), mode = $('#sm').value;
-    let d = S.cards.filter(c => ids.includes(c.folder_id));
+    const sel = $('#sf').value, ids = sel && kids(sel), mode = $('#sm').value;
+    let d = S.cards.filter(c => ids ? ids.includes(c.folder_id) : top(c.folder_id)?.active !== false);
     if ($('#so').checked) d = d.filter(c => c.starred);
     if (mode == 'sr') d = d.filter(c => new Date(c.due) <= new Date());
     if ($('#sh').checked) shuf(d);
