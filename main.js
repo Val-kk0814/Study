@@ -16,8 +16,9 @@ const b64 = f => new Promise(r => { const x = new FileReader(); x.onload = () =>
 async function pdfText(f) { const p = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise; let t = ''; for (let i = 1; i <= p.numPages; i++) t += (await (await p.getPage(i)).getTextContent()).items.map(x => x.str).join(' ') + '\n'; return t }
 async function shrink(f) { const im = await createImageBitmap(f), k = Math.min(1, 1280 / Math.max(im.width, im.height)), c = document.createElement('canvas'); c.width = im.width * k; c.height = im.height * k; c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); return { inline_data: { mime_type: 'image/jpeg', data: c.toDataURL('image/jpeg', .7).split(',')[1] } } }
 const filePart = async f => f.type == 'application/pdf' ? { text: `--- ${f.name} ---\n` + await pdfText(f) } : f.type.startsWith('image/') ? shrink(f) : { text: await f.text() };
-async function ai(prompt, parts = [], json) {
-  const r = await fetch('/api/gemini', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, parts, json }) }).then(r => r.json());
+async function ai(prompt, parts = [], json, think) {
+  const res = await fetch('/api/gemini', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, parts, json, think }) }), raw = await res.text();
+  let r; try { r = JSON.parse(raw) } catch { throw Error(`Server error ${res.status}: ${raw.slice(0, 120)}`) }
   if (r.error) throw Error(r.error);
   if (!json) return r.text;
   const t = r.text.replace(/^```json|```$/g, '').trim();
@@ -160,7 +161,7 @@ addEventListener('keydown', k => {
 
 views.math = v => {
   v.innerHTML = `<h3>Problem</h3><textarea id="mp" rows="3" placeholder="Type a problem, e.g. Solve 2x^2 - 5x + 3 = 0"></textarea>
-  <div class="keys">${['²', '³', '√', '÷', '×', 'π', '∫', '≤', '≥', '≠', '∑', '½'].map(k => `<button class="ghost" data-k="${k}">${k}</button>`).join('')}</div>
+  <div class="keys">${['²', '³', '√', '÷', '×', 'π', 'θ', '∞', '∫', '∑', '≤', '≥', '≠', 'sin(', 'cos(', 'tan(', 'd/dx', 'lim'].map(k => `<button class="ghost" data-k="${k}">${k}</button>`).join('')}</div>
   <h3>Or upload a PDF / photo of problems</h3><input type="file" id="mu" accept="application/pdf,image/*"><div id="pl"></div>
   <select id="mf"><option value="">Topic folder (for Insights)</option>${opts(S.cur)}</select>
   <h3>Variations</h3><div class="row"><select id="mt"><option>different numbers</option><option>edge cases</option><option>slightly harder steps</option></select><button id="gv">Generate 5</button></div><pre id="vo"></pre>
@@ -180,7 +181,7 @@ views.math = v => {
   $('#gv').onclick = async () => {
     if (!mp.value.trim()) return $('#vo').textContent = 'Type or load a problem first.';
     $('#vo').textContent = 'Thinking…';
-    try { $('#vo').textContent = await ai(`Generate 5 new problems based on this sample, varying by: ${$('#mt').value}. Plain text only (no LaTeX). Problems first, then an answer key.\n\nSample problem: ${mp.value}`) } catch (er) { $('#vo').textContent = er.message }
+    try { $('#vo').textContent = await ai(`Generate 5 new problems based on this sample, varying by: ${$('#mt').value}. Plain text only (no LaTeX). Problems first, then an answer key.\n\nSample problem: ${mp.value}`, [], false, true) } catch (er) { $('#vo').textContent = er.message }
   };
   const cv = $('#cv'); cv.width = cv.clientWidth; const x = cv.getContext('2d'); x.lineWidth = 3; x.lineCap = 'round'; x.strokeStyle = '#1C1B22'; x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, 300);
   let d = false; const pos = p => { const r = cv.getBoundingClientRect(); return [p.clientX - r.left, p.clientY - r.top] };
@@ -194,7 +195,7 @@ views.math = v => {
     try {
       if ($('#sv').checked) await savePng(await (await fetch(url)).blob());
       const img = { inline_data: { mime_type: 'image/png', data: url.split(',')[1] } };
-      const r = await ai(`The image is a student's handwritten solution. ${prob ? `The problem is: ${prob}` : 'No problem was typed: read it from the image if written there, otherwise say you cannot tell.'}\nCheck each step. Plain text only, no LaTeX. Return JSON {"correct":boolean,"feedback":"step-by-step feedback pointing out the first error and how to fix it"}.`, [img], true);
+      const r = await ai(`The image is a student's handwritten solution. ${prob ? `The problem is: ${prob}` : 'No problem was typed: read it from the image if written there, otherwise say you cannot tell.'}\nCheck each step. Plain text only, no LaTeX. Return JSON {"correct":boolean,"feedback":"step-by-step feedback pointing out the first error and how to fix it"}.`, [img], true, true);
       $('#fb').textContent = (r.correct ? '✓ ' : '✗ ') + r.feedback;
       sb.from('reviews').insert({ folder_id: $('#mf').value || null, correct: r.correct }).then(() => {});
     } catch (er) { $('#fb').textContent = er.message }
