@@ -26,8 +26,9 @@ async function ai(prompt, parts = [], json, think) {
 }
 
 async function load() {
-  const [{ data: f }, { data: c }] = await Promise.all([sb.from('folders').select('*').order('name'), sb.from('cards').select('*')]);
-  S.folders = f || []; S.cards = c || []; render();
+  const [a, b] = await Promise.all([sb.from('folders').select('*').order('name'), sb.from('cards').select('*')]);
+  if (a.error || b.error) alert('Could not load your data: ' + (a.error || b.error).message);
+  S.folders = a.data || []; S.cards = b.data || []; S.loaded = true; render();
 }
 const IC = { library: '<path d="M5 4h5v16H5zM14 4h5v16h-5z"/>', study: '<rect x="3" y="6" width="18" height="12" rx="3"/>', exam: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 12h6M9 16h6"/>', math: '<path d="M4 20l1-4L16 5l3 3L8 19z"/>', heatmap: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>' };
 const TT = { library: 'Decks', study: 'Study', exam: 'Exam', math: 'Math', heatmap: 'Insights' };
@@ -65,44 +66,49 @@ async function home(v) {
   const decks = S.folders.filter(f => !f.parent_id).map(f => { const ids = kids(f.id), cs = S.cards.filter(c => ids.includes(c.folder_id)); return { f, n: cs.length, d: cs.filter(c => new Date(c.due) <= now).length, m: cs.length ? Math.round(100 * cs.filter(c => c.reps >= 3).length / cs.length) : 0, l: ids.map(i => last[i]).filter(Boolean).sort().pop() } });
   if (S.tab != 'library' || S.cur) return;
   v.innerHTML = `<div class="home"><section class="due">${due.length ? `<small class="meta">Due today</small><div class="count mono">${due.length}</div><p class="meta">cards waiting across ${decks.filter(d => d.d).length} decks</p><button id="sd">Start review</button>` : `<h2>All caught up for today!</h2><p class="meta">Nothing is due. Try cram mode, or add new cards.</p>`}</section>
-  <section><h3>Decks</h3>${decks.map(d => `<button class="deck" data-d="${d.f.id}"><b>${e(d.f.name)}</b><span class="mono meta">${d.d} due · ${d.n} cards</span><div class="bar"><i style="width:${d.m}%"></i></div><small class="meta">${d.m}% mastered · studied ${ago(d.l)}</small></button>`).join('') || '<p class="meta">No decks yet. Create your first class below.</p>'}
+  <section><h3>Decks</h3><p class="meta">Tap a deck to add or import cards.</p>${decks.map(d => `<button class="deck" data-d="${d.f.id}"><b>${e(d.f.name)}</b><span class="mono meta">${d.d} due · ${d.n} cards</span><div class="bar"><i style="width:${d.m}%"></i></div><small class="meta">${d.m}% mastered · studied ${ago(d.l)}</small></button>`).join('') || '<p class="meta">No decks yet. Create your first class below.</p>'}
   <div class="row"><input id="fn" placeholder="New class name"><button id="fa">Add</button></div></section></div>`;
   v.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { S.cur = b.dataset.d; render() });
   if ($('#sd')) $('#sd').onclick = () => { S.deck = mkDeck(shuf(due.slice()), 'sr', 'flash'); S.tab = 'study'; render() };
-  $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (name) { await sb.from('folders').insert({ name }); load() } };
+  $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; const { data, error } = await sb.from('folders').insert({ name }).select().single(); if (error) return alert('Could not add class: ' + error.message); S.folders.push(data); S.cur = data.id; render() };
 }
 function deckView(v) {
-  const cs = S.cards.filter(c => c.folder_id == S.cur);
-  v.innerHTML = `<button class="ghost" id="bk">← All decks</button><h3>Folders</h3><div class="row"><input id="fn" placeholder="Class or topic name"><select id="fp"><option value="">(top-level class)</option>${opts()}</select><button id="fa">Add</button></div>
-  <select id="fs"><option value="">Select folder…</option>${opts(S.cur)}</select>
-  ${S.cur ? `<h3>Add card</h3><input id="cf" placeholder="Front"><input id="cb" placeholder="Back"><input id="cs" placeholder="Source tag (e.g. Lecture 4, Ch.3)"><button id="ca">Add card</button>
-  <h3>AI import (PDF / image / text)</h3><input type="file" id="fl" accept="application/pdf,image/*,text/plain" multiple><div class="row"><input id="nc" type="number" placeholder="Auto" min="1" max="100" style="width:90px"><button id="ag">Generate cards</button></div><p id="msg"></p>
-  <h3>${cs.length} cards</h3>${cs.map(cardRow).join('')}` : ''}`;
-  $('#bk').onclick = () => { S.cur = ''; render() };
-  $('#fs').onchange = x => { S.cur = x.target.value; render() };
-  $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; await sb.from('folders').insert({ name, parent_id: $('#fp').value || null }); load() };
-  if (!S.cur) return;
-  $('#ca').onclick = async () => { await sb.from('cards').insert({ folder_id: S.cur, front: $('#cf').value, back: $('#cb').value, source: $('#cs').value }); load() };
+  const f = S.folders.find(x => x.id == S.cur);
+  if (!f) { S.cur = ''; return render() }
+  const subs = S.folders.filter(x => x.parent_id == S.cur), cs = S.cards.filter(c => c.folder_id == S.cur), msg = t => $('#msg').textContent = t;
+  v.innerHTML = `<button class="ghost" id="bk">← ${f.parent_id ? 'Back' : 'All decks'}</button><h2 style="margin-top:14px">${e(path(f))}</h2>
+  <h3>Topics</h3>${subs.map(x => `<button class="ghost" data-go="${x.id}">${e(x.name)}</button> `).join('')}
+  <div class="row"><input id="fn" placeholder="New topic in this deck"><button id="fa">Add topic</button></div>
+  <h3>Add cards</h3>
+  <div class="card"><b>Manual</b><input id="cf" placeholder="Front (term or question)"><input id="cb" placeholder="Back (definition or answer)"><input id="cs" placeholder="Source tag (optional)"><button id="ca">Add card</button></div>
+  <div class="card"><b>From text, photos or PDFs</b><textarea id="tx" rows="4" placeholder="Paste notes or a term: definition list…"></textarea><input type="file" id="fl" accept="application/pdf,image/*,text/plain" multiple><div class="row"><input id="nc" type="number" placeholder="Count: Auto" min="1" max="100" style="width:140px"><button id="ag">Generate cards</button></div></div>
+  <p id="msg" class="meta"></p><h3>${cs.length} cards</h3>${cs.map(cardRow).join('')}`;
+  $('#bk').onclick = () => { S.cur = f.parent_id || ''; render() };
+  v.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { S.cur = b.dataset.go; render() });
+  $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; const { error } = await sb.from('folders').insert({ name, parent_id: S.cur }); if (error) return msg(error.message); load() };
+  $('#ca').onclick = async () => { if (!$('#cf').value.trim() || !$('#cb').value.trim()) return msg('Fill in both the front and the back.'); const { error } = await sb.from('cards').insert({ folder_id: S.cur, front: $('#cf').value, back: $('#cb').value, source: $('#cs').value }); if (error) return msg(error.message); load() };
   v.querySelectorAll('[data-s]').forEach(b => b.onclick = async () => { const c = S.cards.find(x => x.id == b.dataset.s); await sb.from('cards').update({ starred: !c.starred }).eq('id', c.id); load() });
   v.querySelectorAll('[data-d]').forEach(b => b.onclick = async () => { await sb.from('cards').delete().eq('id', b.dataset.d); load() });
   v.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { S.edit = b.dataset.e; render() });
   v.querySelectorAll('[data-cx]').forEach(b => b.onclick = () => { S.edit = null; render() });
   v.querySelectorAll('[data-sv]').forEach(b => b.onclick = async () => { await sb.from('cards').update({ front: $('#ef').value, back: $('#eb').value, source: $('#es').value }).eq('id', b.dataset.sv); S.edit = null; load() });
   $('#ag').onclick = async () => {
-    const fs = [...$('#fl').files]; if (!fs.length) return;
-    $('#msg').textContent = 'Generating…';
+    const fs = [...$('#fl').files], tx = $('#tx').value.trim();
+    if (!fs.length && !tx) return msg('Paste some text or choose files first.');
+    msg('Reading and generating…');
     try {
-      const parts = await Promise.all(fs.map(filePart));
-      if (parts.every(p => p.text !== undefined) && parts.map(p => p.text).join('').length < 80) throw Error('No text found. For scanned PDFs, upload page photos instead.');
+      const parts = await Promise.all(fs.map(filePart)); if (tx) parts.unshift({ text: tx });
+      if (parts.every(p => p.text !== undefined) && parts.map(p => p.text).join('').length < 40) throw Error('No readable text found. For scanned PDFs, upload page photos instead.');
       const n = +$('#nc').value;
       const out = await ai(`You are making flashcards from the materials below. ${n ? `Make about ${n} cards.` : 'Choose the number of cards yourself based on the content.'}
-Rules: (1) If the text is already a list of terms and definitions (e.g. "term: definition", "term - definition", tables, glossaries), make exactly one card per pair, keeping the wording faithful. (2) Otherwise pick out the key points, definitions, formulas and facts, one idea per card, scaling the count to how much real content there is (a short page gets few cards, a long chapter gets many). (3) No duplicates, no filler. Keep answers concise.
+Rules: (1) If the text is already a list of terms and definitions (e.g. "term: definition", "term - definition", tables, glossaries), make exactly one card per pair, keeping the wording faithful. (2) Otherwise pick out the key points, definitions, formulas and facts, one idea per card, scaling the count to how much real content there is. (3) No duplicates, no filler. Keep answers concise.
 Return ONE JSON array only: [{"front":"","back":""}].`, parts, true);
-      const src = $('#cs').value || fs.map(f => f.name).join(', ');
-      await sb.from('cards').insert(out.map(c => ({ ...c, folder_id: S.cur, source: src }))); load();
-    } catch (err) { $('#msg').textContent = err.message }
+      const src = $('#cs').value || fs.map(z => z.name).join(', ') || 'Pasted text';
+      const { error } = await sb.from('cards').insert(out.map(c => ({ front: c.front, back: c.back, folder_id: S.cur, source: src })));
+      if (error) throw error; load();
+    } catch (er) { msg(er.message) }
   };
-};
+}
 
 views.study = v => {
   if (S.deck) return run(v);
@@ -278,4 +284,5 @@ function login() {
   $('#si').onclick = () => go(false); $('#su').onclick = () => go(true);
   $('#pw').onkeydown = k => { if (k.key == 'Enter') go(false) };
 }
-sb.auth.onAuthStateChange((_, s) => s ? load() : login());
+sb.auth.onAuthStateChange((_, s) => { S.in = !!s; if (!s) login(); else if (!S.loaded) load() });
+addEventListener('visibilitychange', () => { if (!document.hidden && S.in && S.tab == 'library' && !S.edit) load() });
