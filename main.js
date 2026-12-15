@@ -19,7 +19,9 @@ const filePart = async f => f.type == 'application/pdf' ? { text: `--- ${f.name}
 async function ai(prompt, parts = [], json) {
   const r = await fetch('/api/gemini', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, parts, json }) }).then(r => r.json());
   if (r.error) throw Error(r.error);
-  return json ? JSON.parse(r.text) : r.text;
+  if (!json) return r.text;
+  const t = r.text.replace(/^```json|```$/g, '').trim();
+  try { return JSON.parse(t) } catch { return JSON.parse(t.replace(/\\(?!["\\/bfnrtu])/g, '\\\\')) }
 }
 
 async function load() {
@@ -27,23 +29,55 @@ async function load() {
   S.folders = f || []; S.cards = c || []; render();
 }
 const IC = { library: '<path d="M5 4h5v16H5zM14 4h5v16h-5z"/>', study: '<rect x="3" y="6" width="18" height="12" rx="3"/>', exam: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 12h6M9 16h6"/>', math: '<path d="M4 20l1-4L16 5l3 3L8 19z"/>', heatmap: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>' };
-const TT = { library: 'Library', study: 'Study', exam: 'Exam', math: 'Math', heatmap: 'Insights' };
+const TT = { library: 'Decks', study: 'Study', exam: 'Exam', math: 'Math', heatmap: 'Insights' };
 function render() {
   const due = S.cards.filter(c => new Date(c.due) <= new Date()).length;
-  app.innerHTML = `<header><small>${due} cards due today</small><h1>${TT[S.tab]}</h1></header><main id="v"></main><nav>${Object.keys(TT).map(t => `<button class="${S.tab == t ? 'on' : ''}" data-t="${t}"><svg viewBox="0 0 24 24" width="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">${IC[t]}</svg>${TT[t]}</button>`).join('')}</nav>`;
+  app.innerHTML = `<header><h1>${TT[S.tab]}</h1><span class="mono meta">${due} due</span></header><main id="v"></main><nav>${Object.keys(TT).map(t => `<button class="${S.tab == t ? 'on' : ''}" data-t="${t}"><svg viewBox="0 0 24 24" width="21" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">${IC[t]}</svg>${TT[t]}</button>`).join('')}</nav>`;
   app.querySelectorAll('nav button').forEach(b => b.onclick = () => { S.tab = b.dataset.t; S.deck = null; render() });
   views[S.tab]($('#v'));
 }
 
+const mkDeck = (q, mode, style) => ({ q, mode, style, flip: false, o: null, chk: null, total: q.length, done: 0 });
+const FMT = d => d < 1 ? '10m' : d < 30 ? d + 'd' : Math.round(d / 30) + 'mo';
+const RT = [['Again', 'again'], ['Hard', 'hard'], ['Good', 'good'], ['Easy', 'easy']];
+function sched(c, g) {
+  const { reps, interval: i, ease } = c;
+  if (g == 1) return { reps: 0, interval: 0, ease: Math.max(1.3, ease - .2) };
+  if (g == 2) return { reps, interval: Math.max(1, Math.round((i || 1) * 1.2)), ease: Math.max(1.3, ease - .15) };
+  const n = reps + 1, base = n == 1 ? 1 : n == 2 ? 3 : Math.round(i * ease);
+  return { reps: n, interval: g == 4 ? Math.max(2, Math.round(base * 1.3)) : base, ease: g == 4 ? ease + .15 : ease };
+}
+async function pdfPages(f, max = 8) {
+  const p = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise, out = [];
+  for (let i = 1; i <= Math.min(p.numPages, max); i++) { const pg = await p.getPage(i), vp = pg.getViewport({ scale: 1.5 }), c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height; await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise; out.push({ inline_data: { mime_type: 'image/jpeg', data: c.toDataURL('image/jpeg', .7).split(',')[1] } }) }
+  return out;
+}
 const cardRow = c => S.edit == c.id ? `<div class="card"><input id="ef" value="${e(c.front)}"><input id="eb" value="${e(c.back)}"><input id="es" value="${e(c.source || '')}" placeholder="Source"><div class="row"><button data-sv="${c.id}">Save</button><button class="ghost" data-cx>Cancel</button></div></div>`
   : `<div class="card"><b>${e(c.front)}</b><div>${e(c.back)}</div><small>${e(c.source || '')}</small><div class="row"><button class="ghost" data-s="${c.id}">${c.starred ? '★' : '☆'}</button><button class="ghost" data-e="${c.id}">Edit</button><button class="ghost" data-d="${c.id}">Delete</button></div></div>`;
-views.library = v => {
+views.library = v => S.cur ? deckView(v) : home(v);
+async function home(v) {
+  v.textContent = '';
+  const now = new Date(), due = S.cards.filter(c => new Date(c.due) <= now);
+  const { data: rv } = await sb.from('reviews').select('folder_id,at').order('at', { ascending: false }).limit(1000);
+  const last = {}; (rv || []).forEach(r => { if (r.folder_id && !last[r.folder_id]) last[r.folder_id] = r.at });
+  const ago = t => { if (!t) return 'never'; const d = Math.floor((now - new Date(t)) / 864e5); return d < 1 ? 'today' : d + 'd ago' };
+  const decks = S.folders.filter(f => !f.parent_id).map(f => { const ids = kids(f.id), cs = S.cards.filter(c => ids.includes(c.folder_id)); return { f, n: cs.length, d: cs.filter(c => new Date(c.due) <= now).length, m: cs.length ? Math.round(100 * cs.filter(c => c.reps >= 3).length / cs.length) : 0, l: ids.map(i => last[i]).filter(Boolean).sort().pop() } });
+  if (S.tab != 'library' || S.cur) return;
+  v.innerHTML = `<div class="home"><section class="due">${due.length ? `<small class="meta">Due today</small><div class="count mono">${due.length}</div><p class="meta">cards waiting across ${decks.filter(d => d.d).length} decks</p><button id="sd">Start review</button>` : `<h2>All caught up for today!</h2><p class="meta">Nothing is due. Try cram mode, or add new cards.</p>`}</section>
+  <section><h3>Decks</h3>${decks.map(d => `<button class="deck" data-d="${d.f.id}"><b>${e(d.f.name)}</b><span class="mono meta">${d.d} due · ${d.n} cards</span><div class="bar"><i style="width:${d.m}%"></i></div><small class="meta">${d.m}% mastered · studied ${ago(d.l)}</small></button>`).join('') || '<p class="meta">No decks yet. Create your first class below.</p>'}
+  <div class="row"><input id="fn" placeholder="New class name"><button id="fa">Add</button></div></section></div>`;
+  v.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { S.cur = b.dataset.d; render() });
+  if ($('#sd')) $('#sd').onclick = () => { S.deck = mkDeck(shuf(due.slice()), 'sr', 'flash'); S.tab = 'study'; render() };
+  $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (name) { await sb.from('folders').insert({ name }); load() } };
+}
+function deckView(v) {
   const cs = S.cards.filter(c => c.folder_id == S.cur);
-  v.innerHTML = `<h3>Folders</h3><div class="row"><input id="fn" placeholder="Class or topic name"><select id="fp"><option value="">(top-level class)</option>${opts()}</select><button id="fa">Add</button></div>
+  v.innerHTML = `<button class="ghost" id="bk">← All decks</button><h3>Folders</h3><div class="row"><input id="fn" placeholder="Class or topic name"><select id="fp"><option value="">(top-level class)</option>${opts()}</select><button id="fa">Add</button></div>
   <select id="fs"><option value="">Select folder…</option>${opts(S.cur)}</select>
   ${S.cur ? `<h3>Add card</h3><input id="cf" placeholder="Front"><input id="cb" placeholder="Back"><input id="cs" placeholder="Source tag (e.g. Lecture 4, Ch.3)"><button id="ca">Add card</button>
   <h3>AI import (PDF / image / text)</h3><input type="file" id="fl" accept="application/pdf,image/*,text/plain" multiple><div class="row"><input id="nc" type="number" placeholder="Auto" min="1" max="100" style="width:90px"><button id="ag">Generate cards</button></div><p id="msg"></p>
   <h3>${cs.length} cards</h3>${cs.map(cardRow).join('')}` : ''}`;
+  $('#bk').onclick = () => { S.cur = ''; render() };
   $('#fs').onchange = x => { S.cur = x.target.value; render() };
   $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; await sb.from('folders').insert({ name, parent_id: $('#fp').value || null }); load() };
   if (!S.cur) return;
@@ -82,74 +116,86 @@ views.study = v => {
     if (mode == 'sr') d = d.filter(c => new Date(c.due) <= new Date());
     if ($('#sh').checked) shuf(d);
     if (!d.length) return $('#msg').textContent = 'No cards match.';
-    S.deck = { q: d, mode, style: $('#st').value, flip: false, o: null, chk: null }; render();
+    S.deck = mkDeck(d, mode, $('#st').value); render();
   };
 };
+function flip() { const D = S.deck; D.flip = !D.flip; $('#fc').classList.toggle('flipped', D.flip); document.querySelector('.rate').classList.toggle('on', D.flip) }
 function run(v) {
   const D = S.deck, c = D.q[0];
-  if (!c) { v.innerHTML = '<h3>Done 🎉</h3><button id="x">Back</button>'; $('#x').onclick = () => { S.deck = null; render() }; return }
-  const head = `<small>${D.q.length} left · ${D.mode}${D.style == 'flash' ? ' · Space flip, 1 missed, 2 got it, S star' : ''}</small>`;
+  if (!c) { v.innerHTML = `<div class="empty"><h2>Session complete</h2><p class="meta">${D.total} cards reviewed.</p><button id="x">Back to decks</button></div>`; $('#x').onclick = () => { S.deck = null; S.tab = 'library'; render() }; return }
+  const bar = `<div class="bar"><i style="width:${100 * D.done / D.total}%"></i></div><p class="meta"><span class="mono">${D.done}/${D.total}</span> · ${D.mode == 'sr' ? 'spaced repetition' : 'cram'}</p>`;
   if (D.style == 'flash') {
-    v.innerHTML = head + `<div class="big" id="fc">${e(D.flip ? c.back : c.front)}<small>${e(c.source || '')}</small></div><button id="star">${c.starred ? '★' : '☆'}</button> <button id="m">Missed (1)</button> <button id="g">Got it (2)</button>`;
-    $('#fc').onclick = () => { D.flip = !D.flip; render() };
-    $('#m').onclick = () => answer(false); $('#g').onclick = () => answer(true);
+    v.innerHTML = bar + `<div class="stage"><div class="flip enter" id="fc" tabindex="0" role="button" aria-label="Flip card"><div class="face front"><p class="prompt">${e(c.front)}</p><span class="hint">tap to flip <kbd>Space</kbd></span></div><div class="face back"><p class="prompt">${e(c.back)}</p><small class="meta">${e(c.source || '')}</small></div></div></div>
+    <div class="rate">${RT.map(([n, k], i) => `<button class="r-${k}" data-g="${i + 1}"><b>${n}</b><span class="mono">${D.mode == 'sr' ? FMT(sched(c, i + 1).interval) : '&nbsp;'}</span><kbd>${i + 1}</kbd></button>`).join('')}</div>
+    <button class="ghost" id="star">${c.starred ? '★ Starred' : '☆ Star'} <kbd>S</kbd></button>`;
+    $('#fc').onclick = flip; $('#fc').onkeydown = k => { if (k.key == 'Enter') flip() };
+    v.querySelectorAll('[data-g]').forEach(b => b.onclick = () => grade(+b.dataset.g));
   } else if (D.style == 'learn') {
     D.o ??= shuf([c.back, ...shuf(S.cards.filter(x => x.id != c.id && x.back != c.back).map(x => x.back)).slice(0, 3)]);
-    v.innerHTML = head + `<div class="big">${e(c.front)}</div>` + D.o.map((o, i) => `<button class="ghost" style="width:100%;text-align:left" data-i="${i}">${i + 1}. ${e(o)}</button>`).join('');
-    v.querySelectorAll('[data-i]').forEach(b => b.onclick = () => answer(D.o[b.dataset.i] == c.back));
+    v.innerHTML = bar + `<div class="stage"><div class="solo enter"><p class="prompt">${e(c.front)}</p></div></div>` + D.o.map((o, i) => `<button class="opt" data-i="${i}"><kbd>${i + 1}</kbd> ${e(o)}</button>`).join('');
+    v.querySelectorAll('[data-i]').forEach(b => b.onclick = () => grade(D.o[b.dataset.i] == c.back ? 3 : 1));
   } else {
-    v.innerHTML = head + `<div class="big">${e(c.front)}</div><input id="ans" placeholder="Type answer, Enter to check"><p id="res"></p><button id="ov" hidden>I was right</button>`;
+    v.innerHTML = bar + `<div class="stage"><div class="solo enter"><p class="prompt">${e(c.front)}</p></div></div><input id="ans" placeholder="Type your answer, Enter to check"><p id="res"></p><button class="ghost" id="ov" hidden>I was right</button>`;
     const a = $('#ans'); a.focus();
     a.onkeydown = k => { if (k.key != 'Enter') return;
-      if (!D.chk) { D.chk = { ok: a.value.trim().toLowerCase() == c.back.trim().toLowerCase() }; $('#res').innerHTML = (D.chk.ok ? '✅ ' : '❌ ') + 'Answer: ' + e(c.back); $('#ov').hidden = D.chk.ok; }
-      else answer(D.chk.ok) };
-    $('#ov').onclick = () => answer(true);
+      if (!D.chk) { D.chk = { ok: a.value.trim().toLowerCase() == c.back.trim().toLowerCase() }; $('#res').innerHTML = (D.chk.ok ? '✓ ' : '✗ ') + 'Answer: ' + e(c.back); $('#ov').hidden = D.chk.ok }
+      else grade(D.chk.ok ? 3 : 1) };
+    $('#ov').onclick = () => grade(3);
   }
   const st = $('#star'); if (st) st.onclick = () => toggleStar(c);
 }
-async function toggleStar(c) { c.starred = !c.starred; await sb.from('cards').update({ starred: c.starred }).eq('id', c.id); render() }
-function answer(ok) {
-  const D = S.deck, c = D.q.shift(); D.flip = false; D.o = null; D.chk = null;
-  if (D.mode == 'sr') {
-    if (ok) { c.reps++; c.interval = c.reps == 1 ? 1 : c.reps == 2 ? 3 : Math.round(c.interval * c.ease); c.ease += .05 }
-    else { c.reps = 0; c.interval = 0; c.ease = Math.max(1.3, c.ease - .2) }
-    c.due = new Date(Date.now() + (c.interval ? c.interval * 864e5 : 6e5)).toISOString();
-    sb.from('cards').update({ ease: c.ease, interval: c.interval, reps: c.reps, due: c.due }).eq('id', c.id).then(() => {});
-  }
-  if (!ok) D.q.push(c);
+async function toggleStar(c) { c.starred = !c.starred; await sb.from('cards').update({ starred: c.starred }).eq('id', c.id); const b = $('#star'); if (b) b.innerHTML = c.starred ? '★ Starred <kbd>S</kbd>' : '☆ Star <kbd>S</kbd>' }
+function grade(g) {
+  const D = S.deck, c = D.q.shift(), ok = g > 1; D.o = null; D.chk = null; D.flip = false;
+  if (D.mode == 'sr') { const z = sched(c, g); Object.assign(c, z); c.due = new Date(Date.now() + (z.interval ? z.interval * 864e5 : 6e5)).toISOString(); sb.from('cards').update({ ease: c.ease, interval: c.interval, reps: c.reps, due: c.due }).eq('id', c.id).then(() => {}) }
+  if (ok) D.done++; else D.q.push(c);
   sb.from('reviews').insert({ card_id: c.id, folder_id: c.folder_id, correct: ok }).then(() => {});
   render();
 }
 addEventListener('keydown', k => {
-  const D = S.deck; if (S.tab != 'study' || !D || k.target.tagName == 'INPUT') return;
-  if (D.style == 'flash') {
-    if (k.key == ' ') { k.preventDefault(); D.flip = !D.flip; render() }
-    else if (k.key == '1') answer(false); else if (k.key == '2') answer(true);
-    else if (k.key.toLowerCase() == 's') toggleStar(D.q[0]);
-  } else if (D.style == 'learn' && /^[1-4]$/.test(k.key) && D.o?.[k.key - 1] !== undefined) answer(D.o[k.key - 1] == D.q[0].back);
+  const D = S.deck; if (S.tab != 'study' || !D || !D.q[0] || k.target.tagName == 'INPUT') return;
+  if (D.style == 'flash') { if (k.key == ' ') { k.preventDefault(); flip() } else if (/^[1-4]$/.test(k.key) && D.flip) grade(+k.key); else if (k.key.toLowerCase() == 's') toggleStar(D.q[0]) }
+  else if (D.style == 'learn' && /^[1-4]$/.test(k.key) && D.o?.[k.key - 1] !== undefined) grade(D.o[k.key - 1] == D.q[0].back ? 3 : 1);
 });
 
 views.math = v => {
-  v.innerHTML = `<select id="mf"><option value="">Topic folder (for heatmap)</option>${opts(S.cur)}</select>
-  <textarea id="mp" rows="3" placeholder="Paste a sample problem"></textarea>
-  <select id="mt"><option>different numbers</option><option>edge cases</option><option>slightly harder steps</option></select>
-  <button id="gv">Generate 5 variations</button><pre id="vo"></pre>
-  <h3>Scratchpad</h3><canvas id="cv" height="300"></canvas><div class="row"><button id="cl">Clear</button><button id="ck">Check my work</button></div><label class="muted"><input type="checkbox" id="sv"> Save a copy to Photos first</label><p class="muted">Your drawing is erased right after grading and never stored.</p><pre id="fb"></pre>`;
-  const cv = $('#cv'); cv.width = cv.clientWidth; const x = cv.getContext('2d'); x.lineWidth = 3; x.lineCap = 'round'; x.strokeStyle = '#000'; x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, 300);
+  v.innerHTML = `<h3>Problem</h3><textarea id="mp" rows="3" placeholder="Type a problem, e.g. Solve 2x^2 - 5x + 3 = 0"></textarea>
+  <div class="keys">${['²', '³', '√', '÷', '×', 'π', '∫', '≤', '≥', '≠', '∑', '½'].map(k => `<button class="ghost" data-k="${k}">${k}</button>`).join('')}</div>
+  <h3>Or upload a PDF / photo of problems</h3><input type="file" id="mu" accept="application/pdf,image/*"><div id="pl"></div>
+  <select id="mf"><option value="">Topic folder (for Insights)</option>${opts(S.cur)}</select>
+  <h3>Variations</h3><div class="row"><select id="mt"><option>different numbers</option><option>edge cases</option><option>slightly harder steps</option></select><button id="gv">Generate 5</button></div><pre id="vo"></pre>
+  <h3>Scratchpad</h3><canvas id="cv" height="300"></canvas><div class="row"><button class="ghost" id="cl">Clear</button><button id="ck">Check my work</button></div>
+  <label class="meta"><input type="checkbox" id="sv"> Save a copy to Photos first</label><p class="meta">Your drawing is erased right after grading and never stored.</p><pre id="fb"></pre>`;
+  const mp = $('#mp');
+  v.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { mp.setRangeText(b.dataset.k, mp.selectionStart, mp.selectionEnd, 'end'); mp.focus() });
+  $('#mu').onchange = async ev => {
+    const f = ev.target.files[0]; if (!f) return; $('#pl').textContent = 'Reading problems…';
+    try {
+      const parts = f.type == 'application/pdf' ? await pdfPages(f) : [await shrink(f)];
+      const ps = await ai('Transcribe every distinct math problem on these pages, one string each, in plain text (use ^ for powers, sqrt(x), fractions as (a)/(b); no LaTeX). Return ONE JSON array of strings.', parts, true);
+      $('#pl').innerHTML = '<p class="meta">Tap a problem to load it.</p>' + ps.map((p, i) => `<div class="card prob" data-p="${i}">${e(p)}</div>`).join('');
+      $('#pl').querySelectorAll('[data-p]').forEach(d => d.onclick = () => { mp.value = ps[d.dataset.p]; scrollTo({ top: 0, behavior: 'smooth' }) });
+    } catch (er) { $('#pl').textContent = er.message }
+  };
+  $('#gv').onclick = async () => {
+    if (!mp.value.trim()) return $('#vo').textContent = 'Type or load a problem first.';
+    $('#vo').textContent = 'Thinking…';
+    try { $('#vo').textContent = await ai(`Generate 5 new problems based on this sample, varying by: ${$('#mt').value}. Plain text only (no LaTeX). Problems first, then an answer key.\n\nSample problem: ${mp.value}`) } catch (er) { $('#vo').textContent = er.message }
+  };
+  const cv = $('#cv'); cv.width = cv.clientWidth; const x = cv.getContext('2d'); x.lineWidth = 3; x.lineCap = 'round'; x.strokeStyle = '#1C1B22'; x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, 300);
   let d = false; const pos = p => { const r = cv.getBoundingClientRect(); return [p.clientX - r.left, p.clientY - r.top] };
   cv.onpointerdown = p => { d = true; x.beginPath(); x.moveTo(...pos(p)) };
   cv.onpointermove = p => { if (d) { x.lineWidth = p.pressure ? 1 + p.pressure * 5 : 3; x.lineTo(...pos(p)); x.stroke() } };
   cv.onpointerup = cv.onpointerleave = () => d = false;
   $('#cl').onclick = () => { x.fillRect(0, 0, cv.width, 300) };
-  $('#gv').onclick = async () => { $('#vo').textContent = 'Thinking…'; try { $('#vo').textContent = await ai(`Generate 5 new problems based on this sample, varying by: ${$('#mt').value}. Give problems only, then an answer key at the end.\n\n${$('#mp').value}`) } catch (er) { $('#vo').textContent = er.message } };
   $('#ck').onclick = async () => {
     $('#fb').textContent = 'Checking…';
-    let url = cv.toDataURL('image/png');
+    let url = cv.toDataURL('image/png'); const prob = mp.value.trim();
     try {
       if ($('#sv').checked) await savePng(await (await fetch(url)).blob());
       const img = { inline_data: { mime_type: 'image/png', data: url.split(',')[1] } };
-      const r = await ai(`The image is a student's handwritten solution to: "${$('#mp').value}". Check each step. Return JSON {"correct":boolean,"feedback":"step-by-step feedback pointing out the first error and how to fix it"}.`, [img], true);
-      $('#fb').textContent = (r.correct ? '✅ ' : '❌ ') + r.feedback;
+      const r = await ai(`The image is a student's handwritten solution. ${prob ? `The problem is: ${prob}` : 'No problem was typed: read it from the image if written there, otherwise say you cannot tell.'}\nCheck each step. Plain text only, no LaTeX. Return JSON {"correct":boolean,"feedback":"step-by-step feedback pointing out the first error and how to fix it"}.`, [img], true);
+      $('#fb').textContent = (r.correct ? '✓ ' : '✗ ') + r.feedback;
       sb.from('reviews').insert({ folder_id: $('#mf').value || null, correct: r.correct }).then(() => {});
     } catch (er) { $('#fb').textContent = er.message }
     finally { url = null; x.fillRect(0, 0, cv.width, 300) }
@@ -167,7 +213,7 @@ views.heatmap = async v => {
   const st = {}; (r || []).forEach(z => { const s = st[z.folder_id] ??= { n: 0, ok: 0 }; s.n++; s.ok += +z.correct });
   const rows = S.folders.map(f => ({ name: path(f), n: st[f.id]?.n || 0, acc: st[f.id] ? st[f.id].ok / st[f.id].n : null }));
   const weak = rows.filter(z => z.n >= 3).sort((a, b) => a.acc - b.acc).slice(0, 5);
-  v.innerHTML = `<h3>Mastery (last 30 days)</h3><div class="grid">${rows.map(z => `<div class="cell" style="background:${z.acc == null ? '#d9d3ec' : `hsl(${z.acc * 120},65%,35%)`}">${e(z.name)}<br><b>${z.acc == null ? '–' : Math.round(z.acc * 100) + '%'}</b> (${z.n})</div>`).join('')}</div>
+  v.innerHTML = `<h3>Mastery (last 30 days)</h3><div class="grid">${rows.map(z => `<div class="cell" style="background:${z.acc == null ? 'var(--line);color:var(--ink)' : `hsl(${z.acc * 120},32%,38%)`}">${e(z.name)}<br><b>${z.acc == null ? '–' : Math.round(z.acc * 100) + '%'}</b> (${z.n})</div>`).join('')}</div>
   <h3>Weakest topics</h3>${weak.map(z => `<div class="card">${e(z.name)} — ${Math.round(z.acc * 100)}%</div>`).join('') || '<p>Need ≥3 reviews per topic.</p>'}
   <button id="an">AI analysis</button><pre id="ao"></pre>`;
   $('#an').onclick = async () => { $('#ao').textContent = 'Thinking…'; try { $('#ao').textContent = await ai(`Student accuracy by topic (last 30 days): ${JSON.stringify(rows.filter(z => z.n))}. Diagnose weak areas and give a concise 1-week study plan.`) } catch (er) { $('#ao').textContent = er.message } };
@@ -222,7 +268,13 @@ async function submitExam(v) {
 }
 
 function login() {
-  app.innerHTML = '<main><h3>Sign in</h3><input id="em" type="email" placeholder="Email"><button id="ml">Send magic link</button><p id="msg"></p></main>';
-  $('#ml').onclick = async () => { const { error } = await sb.auth.signInWithOtp({ email: $('#em').value, options: { emailRedirectTo: location.origin } }); $('#msg').textContent = error ? error.message : 'Check your email.' };
+  app.innerHTML = `<main><h2 style="font:500 30px var(--serif);margin-top:64px">Welcome back</h2><input id="em" type="email" placeholder="Email" autocomplete="email"><input id="pw" type="password" placeholder="Password" autocomplete="current-password"><div class="row"><button id="si">Sign in</button><button class="ghost" id="su">Create account</button></div><p id="msg" class="meta"></p></main>`;
+  const go = async up => {
+    const c = { email: $('#em').value.trim(), password: $('#pw').value };
+    const { error } = up ? await sb.auth.signUp(c) : await sb.auth.signInWithPassword(c);
+    if (error) $('#msg').textContent = error.message;
+  };
+  $('#si').onclick = () => go(false); $('#su').onclick = () => go(true);
+  $('#pw').onkeydown = k => { if (k.key == 'Enter') go(false) };
 }
 sb.auth.onAuthStateChange((_, s) => s ? load() : login());
