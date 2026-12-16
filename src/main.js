@@ -5,6 +5,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = pdfWorker;
 const sb = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_ANON_KEY);
 const $ = s => document.querySelector(s), app = $('#app'), views = {};
 let S = { folders: [], cards: [], cur: '', tab: 'library', deck: null };
+document.head.append(Object.assign(document.createElement('style'), { textContent: `#pad.full{position:fixed;inset:0;z-index:50;background:var(--bg);padding:12px;display:flex;flex-direction:column;gap:6px}#pad.full canvas{flex:1;min-height:0;height:auto}#pad.full #fb{max-height:30vh;overflow:auto;margin:0}.unit{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:var(--card);color:var(--ink);border:1px solid var(--line);font-weight:400;box-shadow:var(--sh);border-radius:12px;padding:14px;margin:8px 0}.unit b{font:500 17px var(--serif)}.unit:hover{border-color:var(--acc)}button.danger{color:var(--again)}` }));
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
 
 const e = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -80,15 +81,21 @@ function deckView(v) {
   if (!f) { S.cur = ''; return render() }
   const subs = S.folders.filter(x => x.parent_id == S.cur), cs = S.cards.filter(c => c.folder_id == S.cur), msg = t => $('#msg').textContent = t;
   v.innerHTML = `<button class="ghost" id="bk">← ${f.parent_id ? 'Back' : 'All decks'}</button><h2 style="margin-top:14px">${e(path(f))}</h2>${f.parent_id ? '' : `<button class="ghost" id="pz">${f.active === false ? 'Resume studying this deck' : 'Pause deck (hide from due)'}</button>`}
-  <h3>Topics</h3>${subs.map(x => `<button class="ghost" data-go="${x.id}">${e(x.name)}</button> `).join('')}
-  <div class="row"><input id="fn" placeholder="New topic in this deck"><button id="fa">Add topic</button></div>
-  <h3>Add cards</h3>
+  <h3>${f.parent_id ? 'Sub-topics' : 'Units / topics'}</h3>${subs.map(x => { const ids = kids(x.id), n = S.cards.filter(c => ids.includes(c.folder_id)); return `<button class="unit" data-go="${x.id}"><b>${e(x.name)}</b><span class="mono meta">${n.filter(c => new Date(c.due) <= new Date()).length} due · ${n.length} cards</span></button>` }).join('') || '<p class="meta">No units yet. Add one (e.g. "Unit 1: Cells"), open it, and put your flashcards inside.</p>'}
+  <div class="row"><input id="fn" placeholder="New unit / topic name"><button id="fa">Add unit</button></div>
+  <h3>Add cards to “${e(f.name)}”</h3>
   <div class="card"><b>Manual</b><input id="cf" placeholder="Front (term or question)"><input id="cb" placeholder="Back (definition or answer)"><input id="cs" placeholder="Source tag (optional)"><button id="ca">Add card</button></div>
   <div class="card"><b>From text, photos or PDFs</b><textarea id="tx" rows="4" placeholder="Paste notes or a term: definition list…"></textarea><input type="file" id="fl" accept="application/pdf,image/*,text/plain" multiple><div class="row"><input id="nc" type="number" placeholder="Count: Auto" min="1" max="100" style="width:140px"><button id="ag">Generate cards</button></div></div>
-  <p id="msg" class="meta"></p><h3>${cs.length} cards</h3>${cs.map(cardRow).join('')}`;
+  <p id="msg" class="meta"></p><h3>${cs.length} cards in this folder</h3>${cs.map(cardRow).join('')}<h3>Danger zone</h3><button class="ghost danger" id="dl">Delete this ${f.parent_id ? 'unit' : 'class'}</button>`;
   $('#bk').onclick = () => { S.cur = f.parent_id || ''; render() };
   if ($('#pz')) $('#pz').onclick = async () => { const { error } = await sb.from('folders').update({ active: f.active === false }).eq('id', f.id); if (error) return alert('Could not update: ' + error.message + ' (run the SQL step to add the active column)'); load() };
   v.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { S.cur = b.dataset.go; render() });
+  $('#dl').onclick = async () => {
+    const ids = kids(f.id), n = S.cards.filter(c => ids.includes(c.folder_id)).length;
+    if (!confirm(`Delete "${f.name}", its ${ids.length - 1} units and ${n} cards? This can't be undone.`)) return;
+    const { error } = await sb.from('folders').delete().eq('id', f.id); if (error) return msg(error.message);
+    S.cur = f.parent_id || ''; load();
+  };
   $('#fa').onclick = async () => { const name = $('#fn').value.trim(); if (!name) return; const { error } = await sb.from('folders').insert({ name, parent_id: S.cur }); if (error) return msg(error.message); load() };
   $('#ca').onclick = async () => { if (!$('#cf').value.trim() || !$('#cb').value.trim()) return msg('Fill in both the front and the back.'); const { error } = await sb.from('cards').insert({ folder_id: S.cur, front: $('#cf').value, back: $('#cb').value, source: $('#cs').value }); if (error) return msg(error.message); load() };
   v.querySelectorAll('[data-s]').forEach(b => b.onclick = async () => { const c = S.cards.find(x => x.id == b.dataset.s); await sb.from('cards').update({ starred: !c.starred }).eq('id', c.id); load() });
@@ -170,13 +177,14 @@ addEventListener('keydown', k => {
 });
 
 views.math = v => {
+  document.body.style.overflow = '';
   v.innerHTML = `<h3>Problem</h3><textarea id="mp" rows="3" placeholder="Type a problem, e.g. Solve 2x^2 - 5x + 3 = 0"></textarea>
   <div class="keys">${['²', '³', '√', '÷', '×', 'π', 'θ', '∞', '∫', '∑', '≤', '≥', '≠', 'sin(', 'cos(', 'tan(', 'd/dx', 'lim'].map(k => `<button class="ghost" data-k="${k}">${k}</button>`).join('')}</div>
   <h3>Or upload a PDF / photo of problems</h3><input type="file" id="mu" accept="application/pdf,image/*"><div id="pl"></div>
   <select id="mf"><option value="">Topic folder (for Insights)</option>${opts(S.cur)}</select>
   <h3>Variations</h3><div class="row"><select id="mt"><option>different numbers</option><option>edge cases</option><option>slightly harder steps</option></select><button id="gv">Generate 5</button></div><pre id="vo"></pre>
-  <h3>Scratchpad</h3><canvas id="cv" height="300"></canvas><div class="row"><button class="ghost" id="cl">Clear</button><button id="ck">Check my work</button></div>
-  <label class="meta"><input type="checkbox" id="sv"> Save a copy to Photos first</label><p class="meta">Your drawing is erased right after grading and never stored.</p><pre id="fb"></pre>`;
+  <h3>Scratchpad</h3><div id="pad"><div class="row" style="flex-wrap:wrap"><button class="ghost" id="fs">⛶ Fullscreen</button><button class="ghost" id="cl">Clear</button><button id="ck">Check my work</button><button class="ghost" id="nx">Next problem</button></div><div id="ptxt" class="meta"></div><canvas id="cv" height="300"></canvas><label class="meta"><input type="checkbox" id="sv"> Save a copy to Photos first</label><pre id="fb"></pre></div>
+  <p class="meta">Your drawing stays until you tap Next problem, then it's erased. It's never stored.</p>`;
   const mp = $('#mp');
   v.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { mp.setRangeText(b.dataset.k, mp.selectionStart, mp.selectionEnd, 'end'); mp.focus() });
   $('#mu').onchange = async ev => {
@@ -193,12 +201,18 @@ views.math = v => {
     $('#vo').textContent = 'Thinking…';
     try { $('#vo').textContent = await ai(`Generate 5 new problems based on this sample, varying by: ${$('#mt').value}. Plain text only (no LaTeX). Problems first, then an answer key.\n\nSample problem: ${mp.value}`, [], false, true) } catch (er) { $('#vo').textContent = er.message }
   };
-  const cv = $('#cv'); cv.width = cv.clientWidth; const x = cv.getContext('2d'); x.lineWidth = 3; x.lineCap = 'round'; x.strokeStyle = '#1C1B22'; x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, 300);
+  const cv = $('#cv'), x = cv.getContext('2d'), pad = $('#pad');
+  const ink = () => { x.lineWidth = 3; x.lineCap = 'round'; x.lineJoin = 'round'; x.strokeStyle = '#1C1B22'; x.fillStyle = '#fff' };
+  const fit = (w, h) => { const t = document.createElement('canvas'); t.width = cv.width; t.height = cv.height; t.getContext('2d').drawImage(cv, 0, 0); cv.width = w; cv.height = h; ink(); x.fillRect(0, 0, w, h); x.drawImage(t, 0, 0) };
+  cv.width = cv.clientWidth; ink(); x.fillRect(0, 0, cv.width, cv.height);
+  const full = on => { pad.classList.toggle('full', on); document.body.style.overflow = on ? 'hidden' : ''; $('#fs').textContent = on ? '✕ Exit fullscreen' : '⛶ Fullscreen'; $('#ptxt').textContent = on ? mp.value : ''; requestAnimationFrame(() => fit(cv.clientWidth, on ? cv.clientHeight : 300)) };
+  $('#fs').onclick = () => full(!pad.classList.contains('full'));
   let d = false; const pos = p => { const r = cv.getBoundingClientRect(); return [p.clientX - r.left, p.clientY - r.top] };
   cv.onpointerdown = p => { d = true; x.beginPath(); x.moveTo(...pos(p)) };
   cv.onpointermove = p => { if (d) { x.lineWidth = p.pressure ? 1 + p.pressure * 5 : 3; x.lineTo(...pos(p)); x.stroke() } };
   cv.onpointerup = cv.onpointerleave = () => d = false;
-  $('#cl').onclick = () => { x.fillRect(0, 0, cv.width, 300) };
+  $('#cl').onclick = () => x.fillRect(0, 0, cv.width, cv.height);
+  $('#nx').onclick = () => { x.fillRect(0, 0, cv.width, cv.height); $('#fb').textContent = ''; $('#ptxt').textContent = ''; mp.value = ''; $('#vo').textContent = '' };
   $('#ck').onclick = async () => {
     $('#fb').textContent = 'Checking…';
     let url = cv.toDataURL('image/png'); const prob = mp.value.trim();
@@ -209,7 +223,7 @@ views.math = v => {
       $('#fb').textContent = (r.correct ? '✓ ' : '✗ ') + r.feedback;
       sb.from('reviews').insert({ folder_id: $('#mf').value || null, correct: r.correct }).then(() => {});
     } catch (er) { $('#fb').textContent = er.message }
-    finally { url = null; x.fillRect(0, 0, cv.width, 300) }
+    finally { url = null }
   };
 };
 async function savePng(blob) {
